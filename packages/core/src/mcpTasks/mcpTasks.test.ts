@@ -96,6 +96,7 @@ for (const [revision, serve] of SERVERS) {
     await until(() => tab.size === 1, 'the task to be recorded');
     const after = new McpToolSource(url);
     const resumed = after.resume('report', 'c1', CHAT);
+    await until(() => server.gets() >= 1, 'the resume to reach the server');
     server.finish('The report is ready');
     assert.equal(await resumed, 'The report is ready');
     assert.equal(server.runs(), 1);

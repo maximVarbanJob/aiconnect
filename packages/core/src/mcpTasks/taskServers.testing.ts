@@ -322,12 +322,12 @@ function legacyReportServer(store: InMemoryTaskStore, onCreated: (taskId: string
 
 // What a test does with a server of 2025-11-25 whose tasks live in `store`.
 function legacyControls(store: InMemoryTaskStore, created: Resolvers<string>,
-  counts: { runs: number }): Omit<TaskServer, 'http'> {
+  counts: { runs: number; gets: number }): Omit<TaskServer, 'http'> {
   const working = () => store.getAllTasks().filter((task) => task.status === 'working');
   return {
     created: created.promise,
     runs: () => counts.runs,
-    gets: () => 0,
+    gets: () => counts.gets,
     cancels: () => store.getAllTasks().filter((task) => task.status === 'cancelled').map((task) => task.taskId),
     finish: (text) => {
       for (const task of working()) {
@@ -349,8 +349,18 @@ function legacyControls(store: InMemoryTaskStore, created: Resolvers<string>,
 // second until the task ends, and goes on reading after the client left and after the HTTP server closed. Forgetting
 // every task as the HTTP server closes ends those reads, so a test that fails while its task works leaves no timer
 // that keeps its process alive.
-function legacyHttp(answer: (request: Request) => Promise<Response>, store: InMemoryTaskStore): Server {
-  const http = createServer(toNodeHandler({ fetch: answer }));
+function legacyHttp(answer: (request: Request) => Promise<Response>, store: InMemoryTaskStore,
+  counts: { gets: number }): Server {
+  // Counts the requests that read a task, as the server of 2026-07-28 counts its `tasks/get`, so a test waits for a
+  // client to reach the server on either revision.
+  const counted = async (request: Request): Promise<Response> => {
+    const body = await request.clone().text();
+    if (body.includes('"tasks/result"') || body.includes('"tasks/get"')) {
+      counts.gets += 1;
+    }
+    return answer(request);
+  };
+  const http = createServer(toNodeHandler({ fetch: counted }));
   http.on('close', () => store.cleanup());
   return http;
 }
@@ -360,7 +370,7 @@ function legacyHttp(answer: (request: Request) => Promise<Response>, store: InMe
 export function legacyTaskServer(): TaskServer {
   const store = new InMemoryTaskStore();
   const created = resolvers<string>();
-  const counts = { runs: 0 };
+  const counts = { runs: 0, gets: 0 };
   const onCreated = (taskId: string) => {
     counts.runs += 1;
     created.resolve(taskId);
@@ -374,7 +384,7 @@ export function legacyTaskServer(): TaskServer {
     return transport.handleRequest(request);
   };
   const controls = legacyControls(store, created, counts);
-  return { http: legacyHttp(answer, store), ...controls };
+  return { http: legacyHttp(answer, store, counts), ...controls };
 }
 
 // A server of the 2025-11-25 revision with a session per client, the SDK's default: its task store binds each task to
@@ -383,7 +393,7 @@ export function sessionedLegacyTaskServer(): TaskServer {
   const store = new InMemoryTaskStore();
   const sessions = new Map<string, WebStandardStreamableHTTPServerTransport>();
   const created = resolvers<string>();
-  const counts = { runs: 0 };
+  const counts = { runs: 0, gets: 0 };
   const onCreated = (taskId: string) => {
     counts.runs += 1;
     created.resolve(taskId);
@@ -403,7 +413,7 @@ export function sessionedLegacyTaskServer(): TaskServer {
     return transport.handleRequest(request);
   };
   const controls = legacyControls(store, created, counts);
-  return { http: legacyHttp(answer, store), ...controls };
+  return { http: legacyHttp(answer, store, counts), ...controls };
 }
 
 // The server's address once it listens. The test closes it as it ends.
