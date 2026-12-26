@@ -35,8 +35,19 @@ async function sourceOn(url: string): Promise<McpToolSource> {
   return source;
 }
 
-// Lets the requests in flight reach the server.
-const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+// Lets the requests in flight reach the server, up to the state the test is waiting for. A test waits for what it can
+// see, so a loaded machine delays it instead of failing it.
+async function until(seen: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!seen()) {
+    assert.ok(Date.now() < deadline, `ten seconds passed waiting for ${what}`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+// The three steps no state marks: the two checks that something did not happen, and a resume that attaches to a follow
+// already in memory, which asks the server nothing. A moment, since there is nothing to wait for.
+const aMoment = () => new Promise((resolve) => setTimeout(resolve, 50));
 
 // Lets the notifications in flight on real HTTP arrive while the client's clock is mocked.
 async function arrived(): Promise<void> {
@@ -65,7 +76,7 @@ for (const [revision, serve] of SERVERS) {
       const source = await sourceOn(await listening(server.http, t));
       const call = source.callTool('report', {}, { ...CHAT, callId: 'c1' });
       const taskId = await server.created;
-      await settle();
+      await until(() => tab.size === 1, 'the task to be recorded');
       assert.deepEqual([...tab.values()], [taskId]);
       const named = /^aiconnect:task:aiconnect%3Achat%3Ahook%3Abooks:http:\/\/127\.0\.0\.1:\d+\/mcp:c1$/;
       assert.match([...tab.keys()][0], named, 'the key names the conversation, the server and the call');
@@ -82,14 +93,13 @@ for (const [revision, serve] of SERVERS) {
     const before = await sourceOn(url);
     void before.callTool('report', {}, { ...CHAT, callId: 'c1', signal: pageLeftAtEnd(t) }).catch(() => {});
     await server.created;
-    await settle();
+    await until(() => tab.size === 1, 'the task to be recorded');
     const after = new McpToolSource(url);
     const resumed = after.resume('report', 'c1', CHAT);
-    await settle();
     server.finish('The report is ready');
     assert.equal(await resumed, 'The report is ready');
     assert.equal(server.runs(), 1);
-    await settle();
+    await until(() => tab.size === 0, 'the entry to go');
     assert.equal(tab.size, 0);
   });
 
@@ -100,41 +110,41 @@ for (const [revision, serve] of SERVERS) {
     const leaving = new AbortController();
     const left = source.callTool('report', {}, { ...CHAT, callId: 'c1', signal: leaving.signal });
     const taskId = await server.created;
-    await settle();
+    await until(() => tab.size === 1, 'the task to be recorded');
     leaving.abort(leftPage());
     await assert.rejects(left);
-    await settle();
+    await aMoment();
     assert.deepEqual(server.cancels(), [], 'leaving cancels nothing');
     assert.deepEqual([...tab.values()], [taskId], 'the next page finds the task');
     const stop = new AbortController();
     const resumed = source.resume('report', 'c1', { ...CHAT, signal: stop.signal });
-    await settle();
+    await aMoment();
     stop.abort();
     await assert.rejects(resumed);
-    await settle();
+    await until(() => server.cancels().length === 1, 'the task to be cancelled');
     assert.deepEqual(server.cancels(), [taskId]);
     assert.equal(tab.size, 0);
   });
 
   test(`a ${revision} task that fails reads to the model as a tool error`, async (t) => {
-    openTab(t);
+    const tab = openTab(t);
     const server = serve();
     const source = await sourceOn(await listening(server.http, t));
     const call = source.callTool('report', {}, { ...CHAT, callId: 'c1' });
     await server.created;
-    await settle();
+    await until(() => tab.size === 1, 'the task to be recorded');
     server.fail('The archive is offline');
     assert.match(String(await call), /^Tool error: .*The archive is offline/);
   });
 
   test(`a ${revision} task the server forgot resumes as interrupted, and the tool does not run again`, async (t) => {
-    openTab(t);
+    const tab = openTab(t);
     const server = serve();
     const url = await listening(server.http, t);
     const before = await sourceOn(url);
     void before.callTool('report', {}, { ...CHAT, callId: 'c1', signal: pageLeftAtEnd(t) }).catch(() => {});
     await server.created;
-    await settle();
+    await until(() => tab.size === 1, 'the task to be recorded');
     server.forget();
     assert.equal(await new McpToolSource(url).resume('report', 'c1', CHAT), INTERRUPTED);
     assert.equal(server.runs(), 1);
@@ -143,13 +153,13 @@ for (const [revision, serve] of SERVERS) {
 
 test('a 2025-11-25 server with sessions resumes a page\'s call as interrupted, since its task belongs to the session',
   async (t) => {
-    openTab(t);
+    const tab = openTab(t);
     const server = sessionedLegacyTaskServer();
     const url = await listening(server.http, t);
     const before = await sourceOn(url);
     void before.callTool('report', {}, { ...CHAT, callId: 'c1', signal: pageLeftAtEnd(t) }).catch(() => {});
     await server.created;
-    await settle();
+    await until(() => tab.size === 1, 'the task to be recorded');
     const after = await sourceOn(url);
     assert.equal(await after.resume('report', 'c1', CHAT), INTERRUPTED);
     assert.equal(server.runs(), 1);
@@ -178,7 +188,7 @@ test('a task\'s result is checked against the tool\'s output schema, and fails a
       const source = await sourceOn(await listening(server.http, t));
       const call = source.callTool('report', {});
       await server.created;
-      await settle();
+      await until(() => server.gets() >= 1, 'the client to read the task');
       server.finish('Report ready', structured);
       if (fails) {
         await assert.rejects(call, fails);
@@ -195,8 +205,8 @@ test('a 2026-07-28 task followed on its subscription costs one tasks/get, read a
     const source = await sourceOn(await listening(server.http, t));
     const call = source.callTool('report', {});
     await server.created;
-    await settle();
-    await settle();
+    await until(() => server.gets() >= 1, 'the client to read the task');
+    await aMoment();
     server.finish('Done');
     assert.equal(await call, 'Done');
     assert.equal(server.gets(), 1);
@@ -209,9 +219,9 @@ test('a dropped subscription opens again and reads the task once more, so a stat
     const source = await sourceOn(await listening(server.http, t));
     const call = source.callTool('report', {});
     await server.created;
-    await settle();
+    await until(() => server.gets() >= 1, 'the client to read the task');
     server.dropStreams();
-    await settle();
+    await until(() => server.gets() >= 2, 'the client to read the task again');
     server.finish('Done after the drop');
     assert.equal(await call, 'Done after the drop');
     assert.equal(server.gets(), 2);
@@ -245,10 +255,10 @@ for (const [outage, fail] of OUTAGES) {
         });
         const call = source.callTool('report', {});
         await server.created;
-        await settle();
+        await until(() => server.gets() >= 1, 'the client to read the task');
         failures = 1;
         server.dropStreams();
-        await settle();
+        await until(() => server.gets() >= 2, 'the client to read the task again');
         server.finish('Done after the outage');
         assert.equal(await call, 'Done after the outage');
         assert.equal(failures, 0);
